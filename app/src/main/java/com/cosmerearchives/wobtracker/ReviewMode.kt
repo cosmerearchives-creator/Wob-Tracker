@@ -53,12 +53,16 @@ fun ReviewMode(library: WobLibrary, libraryRevision: Int, onChanged: () -> Unit,
     var dirty by remember(current?.id, localRefresh) { mutableStateOf(false) }
     var showSourceDetails by remember(current?.id) { mutableStateOf(false) }
     var handsFree by remember { mutableStateOf(false) }
+    var showCommands by remember { mutableStateOf(false) }
+    // Spoken before the next WoB, e.g. "Saved as Cosmere, needs export. Next,"
+    var spokenIntro by remember { mutableStateOf("") }
     val microphonePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
+            spokenIntro = "Review on the go."
             handsFree = true
             message = ""
         } else {
-            message = "Microphone access is required to enable Hands-Free Mode."
+            message = "Microphone access is required for Review on the Go."
         }
     }
 
@@ -85,28 +89,33 @@ fun ReviewMode(library: WobLibrary, libraryRevision: Int, onChanged: () -> Unit,
             OutlinedButton(onClick = {
                 if (handsFree) handsFree = false
                 else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                    spokenIntro = "Review on the go."
                     handsFree = true
                     message = ""
                 } else microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
-            }) { Text(if (handsFree) "Stop Hands-Free Mode" else "Start Hands-Free Mode") }
+            }) { Text(if (handsFree) "Stop Review on the Go" else "Start Review on the Go") }
             if (handsFree) {
                 HandsFreeReview(
                     library = library,
                     entry = current,
                     initialTags = tags,
                     initialNotes = notes,
-                    initialCosmere = cosmere,
-                    initialExtended = extended,
-                    initialWritingExcuses = writingExcuses,
+                    intro = spokenIntro,
                     onAdvance = { outcome, saved ->
                         passedIds = passedIds + current.id
                         localRefresh++
                         message = "✓ $outcome"
+                        spokenIntro = "$outcome Next,"
                         if (saved) onChanged()
                         onNext()
                     },
                     onStop = { handsFree = false }
                 )
+            } else {
+                TextButton(onClick = { showCommands = !showCommands }, contentPadding = PaddingValues(horizontal = 4.dp)) {
+                    Text(if (showCommands) "Hide voice commands" else "Show voice commands", color = ReviewPlum)
+                }
+                if (showCommands) VoiceCommandList()
             }
         } else if (handsFree) {
             LaunchedEffect(Unit) { handsFree = false }
