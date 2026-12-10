@@ -41,6 +41,7 @@ internal class HandsFreeReviewSession(
     initialTags: String,
     initialNotes: String,
     private val intro: String,
+    private val muter: BeepMuter,
     private val updateStatus: (String) -> Unit,
     private val onAdvance: (String, Boolean) -> Unit,
     private val onStop: () -> Unit
@@ -64,14 +65,11 @@ internal class HandsFreeReviewSession(
     private var recognizerFailures = 0
     private val sentences: List<String> = buildSentences()
     private val tts: TextToSpeech
-    private val recognizer: SpeechRecognizer?
+    private var recognizer: SpeechRecognizer? = null
+    private var onDevice = false
 
     init {
-        recognizer = try {
-            if (SpeechRecognizer.isRecognitionAvailable(context)) {
-                SpeechRecognizer.createSpeechRecognizer(context).also { it.setRecognitionListener(this) }
-            } else null
-        } catch (_: Exception) { null }
+        recognizer = createRecognizer(preferOnDevice = true)
         tts = TextToSpeech(context) { result ->
             main.post {
                 if (stopped) return@post
@@ -108,6 +106,39 @@ internal class HandsFreeReviewSession(
                 main.post { if (!stopped && (utteranceId == lastUtterance || utteranceId == readingEndUtterance)) fail("Voice playback failed. Stop and retry.") }
             }
         })
+    }
+
+    /**
+     * The on-device recognizer (Android 12+) doesn't play the "Google is listening"
+     * chime, so it is preferred. If its language pack isn't installed, fall back to
+     * the standard recognizer.
+     */
+    private fun createRecognizer(preferOnDevice: Boolean): SpeechRecognizer? {
+        if (preferOnDevice && !onDeviceFailed && Build.VERSION.SDK_INT >= 31) {
+            val available = Build.VERSION.SDK_INT < 33 || try { SpeechRecognizer.isOnDeviceRecognitionAvailable(context) } catch (_: Exception) { false }
+            if (available) {
+                try {
+                    return SpeechRecognizer.createOnDeviceSpeechRecognizer(context).also {
+                        it.setRecognitionListener(this)
+                        onDevice = true
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+        onDevice = false
+        return try {
+            if (SpeechRecognizer.isRecognitionAvailable(context)) {
+                SpeechRecognizer.createSpeechRecognizer(context).also { it.setRecognitionListener(this) }
+            } else null
+        } catch (_: Exception) { null }
+    }
+
+    private fun fallBackToStandardRecognizer(): Boolean {
+        if (!onDevice) return false
+        onDeviceFailed = true
+        try { recognizer?.destroy() } catch (_: Exception) {}
+        recognizer = createRecognizer(preferOnDevice = false)
+        return recognizer != null
     }
 
     // ---- Text ---------------------------------------------------------------------------
@@ -151,6 +182,7 @@ internal class HandsFreeReviewSession(
         silenceMic()
         phase = Phase.READING
         serial++
+        muter.unmuteMedia()
         readIndex = from.coerceIn(0, sentences.lastIndex)
         updateStatus("Reading WoB #${entry.id}. Say a command at any time.")
         val start = readIndex
@@ -191,6 +223,7 @@ internal class HandsFreeReviewSession(
         updateStatus(status)
         val id = "ask-$serial"
         lastUtterance = id
+        muter.unmuteMedia()
         speak(question, TextToSpeech.QUEUE_FLUSH, id)
     }
 
@@ -209,6 +242,12 @@ internal class HandsFreeReviewSession(
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, mode == ListenMode.COMMANDS)
+            if (mode == ListenMode.COMMANDS && phase == Phase.READING) {
+                // Fewer restarts while reading means fewer chimes.
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 60000L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 10000L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 10000L)
+            }
             if (phase == Phase.NOTES) {
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L)
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
@@ -219,6 +258,8 @@ internal class HandsFreeReviewSession(
         }
         try {
             rec.cancel()
+            // Nothing is being read aloud, so media can be muted to hide the chime.
+            if (phase != Phase.READING && !tts.isSpeaking) muter.muteMedia()
             listenMode = mode
             listenStartIndex = readIndex
             if (mode == ListenMode.ANSWER) updateStatus("Listening: ${phaseLabel()}")
@@ -239,6 +280,7 @@ internal class HandsFreeReviewSession(
 
     private fun retryListening(reason: String) {
         recognizerFailures++
+        if (recognizerFailures == 3 && fallBackToStandardRecognizer()) recognizerFailures = 0
         if (recognizerFailures > 5) {
             fail("$reason. Speech recognition stopped responding.")
             return
@@ -284,13 +326,23 @@ internal class HandsFreeReviewSession(
         listenMode = ListenMode.NONE
         when (error) {
             SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> fail("Microphone permission is required for Review on the Go.")
+            // 11: the on-device service disconnected. 12 and 13: its language pack is missing.
+            SpeechRecognizer.ERROR_SERVER, 11, 12, 13 -> if (fallBackToStandardRecognizer()) listen(mode) else retryListening("Speech recognition had a problem")
             SpeechRecognizer.ERROR_CLIENT, SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> retryListening("Speech recognition was busy")
             else -> when {
                 // Keep listening for commands for as long as reading continues.
-                mode == ListenMode.COMMANDS && phase == Phase.READING -> listen(ListenMode.COMMANDS)
-                else -> noAnswer()
+                // A short pause stops a fast restart loop (and its chimes) when nothing is heard.
+                mode == ListenMode.COMMANDS && phase == Phase.READING ->
+                    main.postDelayed({ if (!stopped && listenMode == ListenMode.NONE && phase == Phase.READING) listen(ListenMode.COMMANDS) }, 600L)
+                else -> afterChime { noAnswer() }
             }
         }
+    }
+
+    /** The end-of-listening chime plays as results arrive; let it pass while media is muted. */
+    private fun afterChime(next: () -> Unit) {
+        if (!muter.mediaMuted) { next(); return }
+        main.postDelayed({ if (!stopped) next() }, 350L)
     }
 
     override fun onResults(results: Bundle?) {
@@ -301,15 +353,20 @@ internal class HandsFreeReviewSession(
         if (mode == ListenMode.COMMANDS) {
             val command = if (onlyEchoOfTranscript(heard)) null else VoiceCommands.parse(heard)
             when {
-                command != null -> execute(command)
+                command != null -> afterChime { execute(command) }
                 phase == Phase.READING -> listen(ListenMode.COMMANDS)
-                else -> noAnswer()
+                else -> afterChime { noAnswer() }
             }
             return
         }
-        if (heard.isBlank()) { noAnswer(); return }
-        VoiceCommands.parse(heard)?.let { execute(it); return }
-        answer(heard)
+        afterChime {
+            val command = VoiceCommands.parse(heard)
+            when {
+                heard.isBlank() -> noAnswer()
+                command != null -> execute(command)
+                else -> answer(heard)
+            }
+        }
     }
 
     /** Silence or an unrecognised reply. After a few tries, move on instead of nagging. */
@@ -395,6 +452,11 @@ internal class HandsFreeReviewSession(
     fun holdOn() { if (!stopped) execute(VoiceCommands.Command.HoldOn) }
     fun skip() { if (!stopped) execute(VoiceCommands.Command.Skip) }
 
+    private companion object {
+        /** Remembered for the rest of the app run, so each WoB doesn't retry a broken on-device recognizer. */
+        var onDeviceFailed = false
+    }
+
     fun stop() {
         if (stopped) return
         stopped = true
@@ -402,6 +464,7 @@ internal class HandsFreeReviewSession(
         main.removeCallbacksAndMessages(null)
         try { recognizer?.cancel(); recognizer?.destroy() } catch (_: Exception) {}
         try { tts.stop(); tts.shutdown() } catch (_: Exception) {}
+        muter.unmuteMedia()
     }
 }
 
@@ -424,12 +487,18 @@ fun HandsFreeReview(
     val updatedStop by rememberUpdatedState(onStop)
     val context = LocalContext.current
     val view = LocalView.current
+    val muter = remember { BeepMuter(context.applicationContext) }
+    DisposableEffect(muter) {
+        muter.muteForSession()
+        onDispose { muter.restoreAll() }
+    }
     val session = remember(entry.id) {
         HandsFreeReviewSession(
             context = context,
             entry = entry, library = library,
             initialTags = initialTags, initialNotes = initialNotes,
             intro = intro,
+            muter = muter,
             updateStatus = { status = it },
             onAdvance = { message, saved -> updatedAdvance(message, saved) },
             onStop = { updatedStop() }
